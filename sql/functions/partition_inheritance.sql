@@ -104,6 +104,9 @@ BEGIN
         v_schemaname, v_tablename, v_schemaname, v_tablename || '_' || v_suffix
         );
 
+    RAISE DEBUG 'Moving identity columns from % to %', v_schemaname || '.' || v_tablename || '_' || v_suffix, v_schemaname || '.' || v_tablename;
+    PERFORM dba.partition_move_identity_to_new_table(v_schemaname, v_tablename || '_' || v_suffix, v_tablename);
+
     RAISE DEBUG 'Copying FK % based on %', v_schemaname || '.' || v_tablename, v_tablename || '_' || v_suffix;
     PERFORM dba.partition_copy_fk_to_new_table(v_schemaname, v_tablename || '_' || v_suffix, v_tablename);
 
@@ -141,7 +144,7 @@ BEGIN
 
     RAISE DEBUG 'Creating overflow table % based on %', v_schemaname || '.' || v_tablename || '_overflow', v_tablename;
     EXECUTE format(
-            'CREATE TABLE %I.%I (LIKE %I.%I INCLUDING ALL)',
+            'CREATE TABLE %I.%I (LIKE %I.%I INCLUDING ALL EXCLUDING IDENTITY)',
             v_schemaname, v_tablename || '_overflow', v_schemaname, v_tablename
         );
 

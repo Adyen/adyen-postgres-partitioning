@@ -32,6 +32,7 @@
 \i sql/functions/partition_copy_fk_to_new_table.sql
 \i sql/functions/partition_copy_indexes_to_new_table.sql
 \i sql/functions/partition_create_table_inherits_from_template.sql
+\i sql/functions/partition_move_identity_to_new_table.sql
 \i sql/functions/partition_alter_partitioned_table_options.sql
 
 -- Partition conversion and table setup

@@ -270,6 +270,10 @@ BEGIN
         v_schemaname, v_tablename, v_table_owner
         );
 
+    -- Before the mammoth is attached: PostgreSQL 17 and later refuse to attach a table with an identity column.
+    RAISE DEBUG 'Moving identity columns from % to %', v_schemaname || '.' || v_tablesource, v_schemaname || '.' || v_tablename;
+    PERFORM dba.partition_move_identity_to_new_table(v_schemaname, v_tablesource, v_tablename);
+
     RAISE LOG 'Copying indexes FROM % TO %', v_schemaname ||'.'|| v_tablesource, v_schemaname ||'.'|| v_tablename;
     PERFORM dba.partition_copy_indexes_to_new_table(v_schemaname, v_tablesource, v_tablename, FALSE, TRUE, v_keycolumn);
 
