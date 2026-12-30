@@ -13,12 +13,13 @@ Steps:
   6. Detach the mammoth partition.
   7. Rename indexes on the mammoth back to their original names (reverse of what partition_native did).
   8. Rename constraints on the mammoth that contain _mammoth back to original names.
-  9. Rename the partitioned shell to <table>_partitioned_retired.
- 10. Rename the mammoth to the original table name.
- 11. Re-add incoming FK constraints:
+  9. Move the identity columns from the partitioned shell to the mammoth.
+ 10. Rename the partitioned shell to <table>_partitioned_retired.
+ 11. Rename the mammoth to the original table name.
+ 12. Re-add incoming FK constraints:
      - non-partitioned referencing tables: ADD ... NOT VALID, then set convalidated=true
      - partitioned referencing tables: per-partition NOT VALID + convalidated, then ADD on parent
- 12. Return — caller must COMMIT to release the lock.
+ 13. Return — caller must COMMIT to release the lock.
 
 After committing, call partition_table_revert_cleanup to drop the detached partitions and
 remove metadata.
@@ -141,6 +142,7 @@ BEGIN
     RAISE LOG '%  RENAME indexes on %.% from _mammoth back to original names', v_dry_run_prefix, v_schemaname, v_mammoth_name;
     RAISE LOG '%  RENAME constraints on %.% from _mammoth back to original names', v_dry_run_prefix, v_schemaname, v_mammoth_name;
     RAISE LOG '%  MOVE triggers from parent shell to %', v_dry_run_prefix, v_mammoth_name;
+    RAISE LOG '%  MOVE identity columns from parent shell to %', v_dry_run_prefix, v_mammoth_name;
     RAISE LOG '%  RENAME %.% -> %.%', v_dry_run_prefix, v_schemaname, v_tablename,    v_schemaname, v_retired_name;
     RAISE LOG '%  RENAME %.% -> %.%', v_dry_run_prefix, v_schemaname, v_mammoth_name, v_schemaname, v_tablename;
     IF v_fk_count > 0 THEN
@@ -352,6 +354,13 @@ BEGIN
         EXECUTE format('DROP TRIGGER %I ON %I.%I', v_trig_name, v_schemaname, v_tablename);
         RAISE LOG 'moved trigger % to %', v_trig_name, v_mammoth_name;
     END LOOP;
+
+    -- ----------------------------------------------------------------
+    -- G5. Move identity columns from parent shell back to mammoth
+    --     They were moved to the parent during partitioning (partition_native).
+    -- ----------------------------------------------------------------
+
+    PERFORM dba.partition_move_identity_to_new_table(v_schemaname, v_tablename, v_mammoth_name);
 
     -- ----------------------------------------------------------------
     -- H. Rename: parent shell -> _partitioned_retired, mammoth -> original

@@ -36,6 +36,7 @@ DECLARE
     v_suffix         TEXT := 'old';
     v_rows           RECORD;
     v_indexes        RECORD;
+    v_column         TEXT;
     v_col_type       TEXT;
     v_min            TEXT;
     v_max            TEXT;
@@ -66,6 +67,10 @@ BEGIN
         v_schema_name || '.' || v_table_name, v_schema_name || '.' || v_table_name || '_' || v_suffix;
     EXECUTE format($fmt$CREATE TABLE %I.%I (LIKE %I.%I INCLUDING ALL) PARTITION BY RANGE (%I)$fmt$,
         v_schema_name, v_table_name, v_schema_name, v_table_name || '_' || v_suffix, v_key_column);
+
+    RAISE DEBUG 'Moving identity columns from % to %',
+        v_schema_name || '.' || v_table_name || '_' || v_suffix, v_schema_name || '.' || v_table_name;
+    PERFORM dba.partition_move_identity_to_new_table(v_schema_name, v_table_name || '_' || v_suffix, v_table_name);
 
     RAISE DEBUG 'Copy column options from % to %',
         v_schema_name || '.' || v_table_name || '_' || v_suffix, v_schema_name || '.' || v_table_name;
@@ -149,6 +154,16 @@ BEGIN
 
         EXECUTE format($fmt$ALTER TABLE %I.%I NO INHERIT %I.%I;$fmt$,
             v_rows.nspname, v_rows.relname, v_schema_name, v_table_name || '_' || v_suffix);
+
+        -- PostgreSQL 17 and later refuse to attach a table with an identity column.
+        FOR v_column IN (
+            SELECT attname FROM pg_attribute
+            WHERE attrelid = format('%I.%I', v_rows.nspname, v_rows.relname)::regclass
+              AND attidentity <> '' AND NOT attisdropped
+        )
+        LOOP
+            EXECUTE format($fmt$ALTER TABLE %I.%I ALTER COLUMN %I DROP IDENTITY$fmt$, v_rows.nspname, v_rows.relname, v_column);
+        END LOOP;
 
         EXECUTE format($fmt$ALTER TABLE %I.%I ADD CONSTRAINT %I CHECK ((%I >= %L::bigint) AND (%I < %L::bigint)) NOT VALID;$fmt$,
             v_rows.nspname, v_rows.relname, v_table_name || '_' || v_min || '_' || v_max || '_' || v_key_column || '_check',
