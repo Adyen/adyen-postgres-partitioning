@@ -3,7 +3,7 @@ When a table is partitioned based on an integer or date/timestamp column this fu
 used to change partition ranges on the empty (future) partitions.
 
 Steps:
-  - Detach all empty partitions from the partitioned table
+  - Detach the empty partitions after the last partition with rows (the oldest partition always stays)
   - Attach the same number of partitions with the new range (v_new_interval)
   - Optionally drop the detached empty partitions
 
@@ -27,9 +27,13 @@ CREATE OR REPLACE FUNCTION dba.partition_change_range_on_partitioned_table(v_sch
 RETURNS boolean
 LANGUAGE plpgsql
 SET search_path = pg_catalog, dba, pg_temp
+SET row_security = off
 AS $function$
 DECLARE
     v_empty_partitions            RECORD;
+    v_ref_table                   RECORD;
+    v_partition                   RECORD;
+    v_has_rows                    BOOLEAN;
     v_partition_column_name       TEXT;
     v_col_type                    TEXT;
     v_last_range                  TEXT ARRAY;
@@ -59,15 +63,59 @@ BEGIN
         RAISE EXCEPTION 'Table %.% is not partitioned on an integer column type', v_schema_name, v_table_name;
     END IF;
 
-    CREATE TEMP TABLE tmp_empty_partitions AS
-    SELECT v_schema_name AS schema_name, child.relname AS partition_name
-    FROM pg_inherits
-    JOIN pg_class parent         ON pg_inherits.inhparent = parent.oid
-    JOIN pg_class child          ON pg_inherits.inhrelid  = child.oid
-    JOIN pg_namespace nmsp_child ON nmsp_child.oid        = child.relnamespace
-    WHERE LOWER(nmsp_child.nspname) = v_schema_name
-      AND LOWER(parent.relname)     = v_table_name
-      AND child.reltuples = 0;
+    -- With an older snapshot, rows committed while waiting for a lock would stay invisible below.
+    IF current_setting('transaction_isolation') IN ('repeatable read', 'serializable') THEN
+        RAISE EXCEPTION 'Changing the partition range requires transaction isolation level read committed';
+    END IF;
+
+    -- Keep writers out until the new partitions are attached. These are the locks partition_detach_partition needs,
+    -- in the same order. ONLY: a vacuum or a long query on a partition with rows does not block the call.
+    FOR v_ref_table IN
+        SELECT DISTINCT confrelid::regclass::text AS referenced_table
+        FROM pg_constraint
+        WHERE conrelid = format('%I.%I', v_schema_name, v_table_name)::regclass
+          AND contype = 'f'
+    LOOP
+        EXECUTE format('LOCK TABLE %s IN SHARE ROW EXCLUSIVE MODE', v_ref_table.referenced_table);
+    END LOOP;
+    EXECUTE format('LOCK TABLE ONLY %I.%I IN ACCESS EXCLUSIVE MODE', v_schema_name, v_table_name);
+
+    CREATE TEMP TABLE tmp_empty_partitions (partition_name TEXT);
+
+    -- Walk back from the last partition to the first one with rows. That is the active partition; the new partitions
+    -- start at its upper bound. Look at the rows: pg_class.reltuples is an estimate that can be missing or outdated.
+    FOR v_partition IN EXECUTE format($sel$
+        SELECT child.relname, bounds.range
+        FROM pg_inherits
+        JOIN pg_class parent         ON pg_inherits.inhparent = parent.oid
+        JOIN pg_class child          ON pg_inherits.inhrelid  = child.oid
+        JOIN pg_namespace nmsp_child ON nmsp_child.oid        = child.relnamespace
+        CROSS JOIN LATERAL regexp_match(pg_get_expr(child.relpartbound, child.oid), '.*\(\''?(.*?)\''?\).*\(\''?(.*?)\''?\).*') AS bounds(range)
+        WHERE LOWER(nmsp_child.nspname) = %L
+          AND LOWER(parent.relname)     = %L
+          AND pg_get_expr(child.relpartbound, child.oid) <> 'DEFAULT'
+        -- MAXVALUE becomes NULL, which sorts first.
+        ORDER BY NULLIF(bounds.range[2], 'MAXVALUE')::%I DESC
+        $sel$, v_schema_name, v_table_name, v_col_type)
+    LOOP
+        -- The partition of the previous round is empty and not the oldest one.
+        IF v_active_partition_name IS NOT NULL THEN
+            INSERT INTO tmp_empty_partitions VALUES (v_active_partition_name);
+        END IF;
+
+        v_active_partition_name := v_partition.relname;
+        v_last_range            := v_partition.range;
+
+        EXECUTE format('SELECT EXISTS (SELECT 1 FROM %I.%I LIMIT 1)', v_schema_name, v_active_partition_name)
+        INTO v_has_rows;
+        EXIT WHEN v_has_rows;
+
+        -- Rows can also be written directly into the partition: lock it and look again.
+        EXECUTE format('LOCK TABLE %I.%I IN ACCESS EXCLUSIVE MODE', v_schema_name, v_active_partition_name);
+        EXECUTE format('SELECT EXISTS (SELECT 1 FROM %I.%I LIMIT 1)', v_schema_name, v_active_partition_name)
+        INTO v_has_rows;
+        EXIT WHEN v_has_rows;
+    END LOOP;
 
     FOR v_empty_partitions IN (SELECT partition_name FROM tmp_empty_partitions)
     LOOP
@@ -78,13 +126,6 @@ BEGIN
             v_partition_name => v_empty_partitions.partition_name,
             v_detach_last    => FALSE);
     END LOOP;
-
-    -- The last remaining partition is now the active one; the new partitions start at its upper bound.
-    SELECT v_childrelname, v_range
-    INTO v_active_partition_name, v_last_range
-    FROM dba.partition_get_last_partition_details(
-        v_schema  => v_schema_name,
-        v_relname => v_table_name);
 
     CASE
         WHEN v_col_type ~ 'int' THEN
